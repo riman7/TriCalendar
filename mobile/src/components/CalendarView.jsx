@@ -1,8 +1,9 @@
-import { useState, useMemo, useEffect, useRef } from "react";
+import { useState, useEffect, useRef } from "react";
 import CalendarCell from "./CalendarCell";
 import {
   getAdMonthGrid,
   getBsMonthGrid,
+  getCachedMonthGrid,
   NEPALI_MONTHS,
   BS_YEARS,
   adToBs,
@@ -12,24 +13,89 @@ import {
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
+function computeMonthTitle(mode, result, year, month) {
+  if (!result || result.length === 0) return { primary: "", secondary: "" };
+  const currentMonthCells = result.filter(c => !c.isOtherMonth);
+  const firstCell = currentMonthCells[0] || result[0];
+  const lastCell = currentMonthCells[currentMonthCells.length - 1] || result[result.length - 1];
+
+  if (mode === "AD") {
+    const d = new Date(Date.UTC(year, month - 1, 1));
+    const adMonthName = d.toLocaleString("en-US", { month: "long", timeZone: "UTC" });
+    const firstBsMonth = firstCell ? (NEPALI_MONTHS[firstCell.bsMonth - 1]?.name ?? "") : "";
+    const lastBsMonth  = lastCell  ? (NEPALI_MONTHS[lastCell.bsMonth - 1]?.name ?? "") : "";
+
+    let secondaryBs = "";
+    if (firstCell && lastCell) {
+      if (firstCell.bsYear !== lastCell.bsYear) {
+        secondaryBs = `${firstBsMonth} ${firstCell.bsYear} - ${lastBsMonth} ${lastCell.bsYear} BS`;
+      } else if (firstBsMonth && lastBsMonth && firstBsMonth !== lastBsMonth) {
+        secondaryBs = `${firstBsMonth}-${lastBsMonth} ${firstCell.bsYear} BS`;
+      } else {
+        secondaryBs = `${firstBsMonth || lastBsMonth} ${firstCell.bsYear} BS`;
+      }
+    }
+    return { primary: `${adMonthName} ${year}`, secondary: secondaryBs };
+  }
+
+  const bsMonthName  = NEPALI_MONTHS[month - 1]?.name ?? "";
+  const bsNepaliName = NEPALI_MONTHS[month - 1]?.np   ?? "";
+  let secondaryAd = "";
+  if (firstCell && lastCell) {
+    const firstAdMonth = new Date(Date.UTC(firstCell.adYear, firstCell.adMonth - 1, 1))
+      .toLocaleString("en-US", { month: "short", timeZone: "UTC" });
+    const lastAdMonth = new Date(Date.UTC(lastCell.adYear, lastCell.adMonth - 1, 1))
+      .toLocaleString("en-US", { month: "short", timeZone: "UTC" });
+
+    if (firstCell.adYear !== lastCell.adYear) {
+      secondaryAd = `${firstAdMonth} ${firstCell.adYear} - ${lastAdMonth} ${lastCell.adYear} AD`;
+    } else if (firstAdMonth !== lastAdMonth) {
+      secondaryAd = `${firstAdMonth}-${lastAdMonth} ${firstCell.adYear} AD`;
+    } else {
+      secondaryAd = `${firstAdMonth} ${firstCell.adYear} AD`;
+    }
+  }
+  return { primary: `${bsMonthName} ${year} BS`, secondary: `${bsNepaliName} · ${secondaryAd}` };
+}
+
 export default function CalendarView({
   selectedDate,
   onSelectDate,
   occurrencesByDateMap,
   todayStr,
-  onVisibleYearChange
+  onVisibleYearChange,
+  location,
+  preferredCalendar = "AD"
 }) {
   // Calendar mode: "AD" (Gregorian) or "BS" (Bikram Sambat)
-  const [calendarMode, setCalendarMode] = useState("AD");
+  const [calendarMode, setCalendarMode] = useState(preferredCalendar === "BS" ? "BS" : "AD");
 
   const [adView, setAdView] = useState(() => {
     const s = selectedDate || todayStr || "2026-11-06";
     const [y, m] = s.split("-").map(Number);
     return { year: y || 2026, month: m || 11 };
   });
-  
+
   // Track the month being viewed in BS: { year, month }
-  const [bsView, setBsView] = useState({ year: 2083, month: 7 }); // Kartik 2083 BS
+  const [bsView, setBsView] = useState(() => {
+    const s = selectedDate || todayStr;
+    const cached = getCachedMonthGrid("AD", adView.year, adView.month);
+    const match = cached?.find((c) => c.adDate === s) || cached?.[14];
+    return match ? { year: match.bsYear, month: match.bsMonth } : { year: 2083, month: 7 };
+  });
+
+  // Compute grid cells — initialize synchronously from cache when available for 0ms paint
+  const [cells, setCells] = useState(() => {
+    const y = calendarMode === "AD" ? adView.year : bsView.year;
+    const m = calendarMode === "AD" ? adView.month : bsView.month;
+    return getCachedMonthGrid(calendarMode, y, m) || [];
+  });
+  const [monthTitle, setMonthTitle] = useState(() => {
+    const y = calendarMode === "AD" ? adView.year : bsView.year;
+    const m = calendarMode === "AD" ? adView.month : bsView.month;
+    const cached = getCachedMonthGrid(calendarMode, y, m);
+    return cached ? computeMonthTitle(calendarMode, cached, y, m) : { primary: "", secondary: "" };
+  });
 
   // State for the "Jump to Date" expandable section
   const [showDatePicker, setShowDatePicker] = useState(false);
@@ -39,10 +105,15 @@ export default function CalendarView({
   const [jumpBsMonth, setJumpBsMonth] = useState(7);
   const [jumpBsDay, setJumpBsDay] = useState(19);
 
-  // Synchronize BS view on initial mount
+  // Synchronize BS view on initial mount (skip plugin call if already resolved from cached grid)
   useEffect(() => {
     const s = selectedDate || todayStr;
     if (s) {
+      const cached = getCachedMonthGrid("AD", adView.year, adView.month);
+      const match = cached?.find((c) => c.adDate === s);
+      if (match) {
+        return;
+      }
       const [y, m, d] = s.split("-").map(Number);
       adToBs(y, m, d).then(bs => {
         setBsView({ year: bs.year, month: bs.month });
@@ -113,8 +184,46 @@ export default function CalendarView({
     }
   };
 
+  // Sync calendarMode when preferredCalendar setting changes
+  const prevPreferredRef = useRef(preferredCalendar);
+  useEffect(() => {
+    if (prevPreferredRef.current !== preferredCalendar) {
+      prevPreferredRef.current = preferredCalendar;
+      handleToggleMode(preferredCalendar === "BS" ? "BS" : "AD");
+    }
+  });
+
+  // Track month swipe animation direction ("next" | "prev" | null)
+  const [swipeDir, setSwipeDir] = useState(null);
+  const touchStartRef = useRef({ x: 0, y: 0, time: 0 });
+
+  const handleTouchStart = (e) => {
+    if (e.touches.length !== 1) return;
+    touchStartRef.current = {
+      x: e.touches[0].clientX,
+      y: e.touches[0].clientY,
+      time: Date.now()
+    };
+  };
+
+  const handleTouchEnd = (e) => {
+    if (e.changedTouches.length !== 1) return;
+    const dx = e.changedTouches[0].clientX - touchStartRef.current.x;
+    const dy = e.changedTouches[0].clientY - touchStartRef.current.y;
+    const dt = Date.now() - touchStartRef.current.time;
+
+    if (dt < 600 && Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.25) {
+      if (dx < 0) {
+        handleNextMonth();
+      } else {
+        handlePrevMonth();
+      }
+    }
+  };
+
   // Navigate months
   const handlePrevMonth = () => {
+    setSwipeDir("prev");
     if (calendarMode === "AD") {
       let nextMonth = adView.month - 1;
       let nextYear = adView.year;
@@ -135,6 +244,7 @@ export default function CalendarView({
   };
 
   const handleNextMonth = () => {
+    setSwipeDir("next");
     if (calendarMode === "AD") {
       let nextMonth = adView.month + 1;
       let nextYear = adView.year;
@@ -192,54 +302,40 @@ export default function CalendarView({
     setShowDatePicker(false);
   };
 
-  // Compute grid cells — async because getMonthAd/getBsMonthGrid delegate to native plugin
-  const [cells, setCells] = useState([]);
-  // Display month title — computed in the same effect as cell loading to avoid a
-  // second redundant adToBs/bsToAd call (Fix #5).
-  const [monthTitle, setMonthTitle] = useState({ primary: "", secondary: "" });
-
   useEffect(() => {
     let cancelled = false;
     async function loadCellsAndTitle() {
       try {
-        let result;
-        if (calendarMode === "AD") {
-          // Single batch call returns all days including BS equivalents
-          result = await getAdMonthGrid(adView.year, adView.month);
-          if (cancelled) return;
-          setCells(result);
+        const activeYear = calendarMode === "AD" ? adView.year : bsView.year;
+        const activeMonth = calendarMode === "AD" ? adView.month : bsView.month;
 
-          // Derive month title from already-fetched grid data — no extra plugin call
-          const d = new Date(Date.UTC(adView.year, adView.month - 1, 1));
-          const adMonthName = d.toLocaleString("en-US", { month: "long", timeZone: "UTC" });
-          // Use mid-month cell's BS info (already in the grid) instead of calling adToBs again
-          const midCell = result[Math.floor(result.length / 2)];
-          const bsMonthName = midCell ? (NEPALI_MONTHS[midCell.bsMonth - 1]?.name ?? "") : "";
-          const bsYear      = midCell?.bsYear ?? "";
-          if (!cancelled) setMonthTitle({
-            primary:   `${adMonthName} ${adView.year}`,
-            secondary: `${bsMonthName} ${bsYear} BS`
-          });
-          if (onVisibleYearChange) onVisibleYearChange(adView.year);
-        } else {
-          result = await getBsMonthGrid(bsView.year, bsView.month);
-          if (cancelled) return;
-          setCells(result);
+        // Paint cached grid immediately if present while ensuring fresh data
+        const cached = getCachedMonthGrid(calendarMode, activeYear, activeMonth);
+        if (cached) {
+          setCells(cached);
+          setMonthTitle(computeMonthTitle(calendarMode, cached, activeYear, activeMonth));
+          const firstCurrent = cached.find(c => !c.isOtherMonth) || cached[0];
+          if (onVisibleYearChange) {
+            onVisibleYearChange(calendarMode === "AD" ? adView.year : firstCurrent?.adYear);
+          }
+          return;
+        }
 
-          const bsMonthName  = NEPALI_MONTHS[bsView.month - 1]?.name  ?? "";
-          const bsNepaliName = NEPALI_MONTHS[bsView.month - 1]?.np    ?? "";
-          // Use first real cell's AD info instead of calling bsToAd again
-          const firstReal = result.find(c => !c.isOtherMonth);
-          const adMonthName = firstReal
-            ? new Date(Date.UTC(firstReal.adYear, firstReal.adMonth - 1, 1))
-                .toLocaleString("en-US", { month: "short", timeZone: "UTC" })
-            : "";
-          const adYear = firstReal?.adYear ?? "";
-          if (!cancelled) setMonthTitle({
-            primary:   `${bsMonthName} ${bsView.year} BS`,
-            secondary: `${bsNepaliName} · ${adMonthName} ${adYear} AD`
-          });
-          if (onVisibleYearChange && adYear) onVisibleYearChange(adYear);
+        const result = calendarMode === "AD"
+          ? await getAdMonthGrid(adView.year, adView.month)
+          : await getBsMonthGrid(bsView.year, bsView.month);
+        if (cancelled) return;
+
+        setCells(result);
+        setMonthTitle(computeMonthTitle(calendarMode, result, activeYear, activeMonth));
+
+        if (onVisibleYearChange) {
+          if (calendarMode === "AD") {
+            onVisibleYearChange(adView.year);
+          } else {
+            const firstCell = result.find(c => !c.isOtherMonth) || result[0];
+            if (firstCell?.adYear) onVisibleYearChange(firstCell.adYear);
+          }
         }
       } catch (err) {
         console.error("Failed to load calendar grid:", err);
@@ -247,7 +343,7 @@ export default function CalendarView({
     }
     loadCellsAndTitle();
     return () => { cancelled = true; };
-  }, [calendarMode, adView, bsView]);
+  }, [calendarMode, adView, bsView, location]);
 
   return (
     <section className="calendar-card" aria-label="Calendar Interface">
@@ -430,7 +526,12 @@ export default function CalendarView({
       </div>
 
       {/* 6. Calendar Cells Grid (each cell has 3 values: center big number, corner small number, bottom tithi) */}
-      <div className="calendar-days-grid">
+      <div
+        key={`${calendarMode}-${calendarMode === "AD" ? `${adView.year}-${adView.month}` : `${bsView.year}-${bsView.month}`}`}
+        className={`calendar-days-grid ${swipeDir === "next" ? "month-swipe-right" : swipeDir === "prev" ? "month-swipe-left" : ""}`}
+        onTouchStart={handleTouchStart}
+        onTouchEnd={handleTouchEnd}
+      >
         {cells.map((cell, idx) => {
           const isSelected = cell.adDate === selectedDate;
           const isToday = cell.adDate === todayStr;

@@ -516,6 +516,70 @@ public class CalendarEnginePlugin extends Plugin {
     }
 
     /**
+     * Return the complete 35- or 42-cell Sunday-first grid for an AD month
+     * (including only the required leading/trailing overflow days) in a single call.
+     */
+    @PluginMethod
+    public void getAdMonthGrid(PluginCall call) {
+        if (calendarService == null) { call.reject("Calendar data could not be loaded"); return; }
+
+        try {
+            Integer year  = call.getInt("year");
+            Integer month = call.getInt("month");
+
+            if (year == null || month == null) {
+                call.reject("Missing required parameters: year or month");
+                return;
+            }
+
+            List<CalendarDate> dates = calendarService.getAdMonthGrid(year, month);
+            JSArray days = new JSArray();
+            for (CalendarDate cd : dates) {
+                days.put(calendarDateToJSObject(cd));
+            }
+
+            JSObject response = new JSObject();
+            response.put("days", days);
+            call.resolve(response);
+
+        } catch (Exception e) {
+            call.reject(e.getMessage());
+        }
+    }
+
+    /**
+     * Return the complete 35- or 42-cell Sunday-first grid for a BS month
+     * (including only the required leading/trailing overflow days) in a single call.
+     */
+    @PluginMethod
+    public void getBsMonthGrid(PluginCall call) {
+        if (calendarService == null) { call.reject("Calendar data could not be loaded"); return; }
+
+        try {
+            Integer year  = call.getInt("year");
+            Integer month = call.getInt("month");
+
+            if (year == null || month == null) {
+                call.reject("Missing required parameters: year or month");
+                return;
+            }
+
+            List<CalendarDate> dates = calendarService.getBsMonthGrid(year, month);
+            JSArray days = new JSArray();
+            for (CalendarDate cd : dates) {
+                days.put(calendarDateToJSObject(cd));
+            }
+
+            JSObject response = new JSObject();
+            response.put("days", days);
+            call.resolve(response);
+
+        } catch (Exception e) {
+            call.reject(e.getMessage());
+        }
+    }
+
+    /**
      * Return every day in a Bikram Sambat (BS) month as an array of
      * {@code CalendarDateObject}s, each carrying AD and Tithi data.
      *
@@ -626,120 +690,162 @@ public class CalendarEnginePlugin extends Plugin {
      *   ]
      * }</pre>
      */
+    private CalendarEvent parseCalendarEvent(JSObject data) {
+        CalendarEvent event = new CalendarEvent();
+
+        String eventIdStr = data.getString("eventId");
+        if (eventIdStr != null) {
+            try { event.setId(Long.parseLong(eventIdStr)); }
+            catch (NumberFormatException ignored) { /* keep null */ }
+        } else {
+            Integer eventIdInt = data.getInteger("eventId");
+            if (eventIdInt != null) event.setId(eventIdInt.longValue());
+        }
+
+        event.setTitle(data.getString("title", ""));
+        event.setDescription(data.getString("description", ""));
+
+        String anchorAdDateStr = data.getString("anchorAdDate");
+        if (anchorAdDateStr == null) {
+            throw new IllegalArgumentException("Missing required parameter: anchorAdDate");
+        }
+        event.setAnchorAdDate(LocalDate.parse(anchorAdDateStr));
+
+        JSObject bsDateObj = data.getJSObject("anchorBsDate");
+        if (bsDateObj != null) {
+            Integer bsY = bsDateObj.getInteger("year");
+            Integer bsM = bsDateObj.getInteger("month");
+            Integer bsD = bsDateObj.getInteger("day");
+            event.setAnchorBsDate(new BsDate(
+                bsY != null ? bsY : 0,
+                bsM != null ? bsM : 0,
+                bsD != null ? bsD : 0
+            ));
+        }
+
+        JSObject lunarObj = data.getJSObject("anchorLunarDate");
+        if (lunarObj != null) {
+            try {
+                Integer tithiNumber = lunarObj.getInteger("tithiNumber");
+                String monthName    = lunarObj.getString("month");
+                Boolean adhikaBool  = lunarObj.getBool("adhika");
+                boolean adhika      = adhikaBool != null && adhikaBool;
+
+                if (tithiNumber != null && monthName != null) {
+                    LunarMonth lunarMonth = LunarMonth.valueOf(monthName.toUpperCase());
+                    TithiInfo tithiInfo = TithiInfo.fromStored(
+                        tithiNumber, lunarMonth, MonthSystem.PURNIMANT, adhika, null
+                    );
+                    event.setAnchorLunarDate(tithiInfo);
+                }
+            } catch (Exception ignored) {
+                // anchorLunarDate is optional — skip on parse failure
+            }
+        }
+
+        String recurrenceStr = data.getString("recurrence", "ONCE");
+        try {
+            event.setRecurrence(Recurrence.valueOf(recurrenceStr.toUpperCase()));
+        } catch (IllegalArgumentException e) {
+            event.setRecurrence(Recurrence.ONCE);
+        }
+
+        String eventTypeStr = data.getString("eventType", "OTHER");
+        try {
+            event.setEventType(EventType.valueOf(eventTypeStr.toUpperCase()));
+        } catch (IllegalArgumentException e) {
+            event.setEventType(EventType.OTHER);
+        }
+
+        Set<ReminderCalendar> reminderCalendars = new HashSet<>();
+        org.json.JSONArray remCalArr = data.optJSONArray("reminderCalendars");
+        if (remCalArr != null) {
+            for (int i = 0; i < remCalArr.length(); i++) {
+                try {
+                    reminderCalendars.add(
+                        ReminderCalendar.valueOf(remCalArr.getString(i).toUpperCase())
+                    );
+                } catch (Exception ignored) {}
+            }
+        }
+        if (reminderCalendars.isEmpty()) {
+            reminderCalendars.add(ReminderCalendar.AD);
+        }
+        event.setReminderCalendars(reminderCalendars);
+
+        return event;
+    }
+
+    private void appendOccurrencesToArray(JSArray occArray, List<EventOccurrence> occurrences, int eventIndex) {
+        for (EventOccurrence occ : occurrences) {
+            if (occ == null || occ.occurrenceDate() == null) continue;
+            JSObject occObj = new JSObject();
+            occObj.put("eventId",          occ.eventId() != null ? occ.eventId() : 0L);
+            if (eventIndex >= 0) {
+                occObj.put("eventIndex", eventIndex);
+            }
+            occObj.put("reminderCalendar", occ.reminderCalendar() != null ? occ.reminderCalendar().name() : "AD");
+            occObj.put("occurrenceDate",   occ.occurrenceDate().toString());
+            occArray.put(occObj);
+        }
+    }
+
     @PluginMethod
     public void generateOccurrences(PluginCall call) {
         if (occurrenceService == null) { call.reject("Calendar data could not be loaded"); return; }
 
         try {
-            CalendarEvent event = new CalendarEvent();
+            CalendarEvent event = parseCalendarEvent(call.getData());
 
-            // ── Event ID (accept string or number from JS) ───────────────
-            String eventIdStr = call.getString("eventId");
-            if (eventIdStr != null) {
-                try { event.setId(Long.parseLong(eventIdStr)); }
-                catch (NumberFormatException ignored) { /* keep null */ }
-            } else {
-                Integer eventIdInt = call.getInt("eventId");
-                if (eventIdInt != null) event.setId(eventIdInt.longValue());
-            }
-
-            event.setTitle(call.getString("title", ""));
-            event.setDescription(call.getString("description", ""));
-
-            // ── anchorAdDate (required) ───────────────────────────────────
-            String anchorAdDateStr = call.getString("anchorAdDate");
-            if (anchorAdDateStr == null) {
-                call.reject("Missing required parameter: anchorAdDate");
-                return;
-            }
-            event.setAnchorAdDate(LocalDate.parse(anchorAdDateStr));
-
-            // ── anchorBsDate ──────────────────────────────────────────────
-            JSObject bsDateObj = call.getObject("anchorBsDate");
-            if (bsDateObj != null) {
-                event.setAnchorBsDate(new BsDate(
-                    bsDateObj.has("year")  ? bsDateObj.getInt("year")  : 0,
-                    bsDateObj.has("month") ? bsDateObj.getInt("month") : 0,
-                    bsDateObj.has("day")   ? bsDateObj.getInt("day")   : 0
-                ));
-            }
-
-            // ── anchorLunarDate (required only for TITHI reminders) ───────
-            // We use TithiInfo.fromStored() so we do NOT need to call Panchang
-            // just to build the anchor object; the TithiOccurrenceService will
-            // call panchang.findDate() internally when it searches future years.
-            JSObject lunarObj = call.getObject("anchorLunarDate");
-            if (lunarObj != null) {
-                try {
-                    int    tithiNumber = lunarObj.getInt("tithiNumber");
-                    String monthName   = lunarObj.getString("month");
-                    boolean adhika     = lunarObj.has("adhika") && lunarObj.getBoolean("adhika");
-
-                    LunarMonth lunarMonth = LunarMonth.valueOf(monthName.toUpperCase());
-                    // Build a lightweight TithiInfo using the public fromStored factory.
-                    // MonthSystem.PURNIMANT matches the Panchang instance used by
-                    // TithiConverter and TithiOccurrenceService.
-                    TithiInfo tithiInfo = TithiInfo.fromStored(
-                        tithiNumber, lunarMonth, MonthSystem.PURNIMANT, adhika, null
-                    );
-                    event.setAnchorLunarDate(tithiInfo);
-                } catch (Exception ignored) {
-                    // anchorLunarDate is optional — skip on parse failure
-                }
-            }
-
-            // ── Recurrence ────────────────────────────────────────────────
-            String recurrenceStr = call.getString("recurrence", "ONCE");
-            try {
-                event.setRecurrence(Recurrence.valueOf(recurrenceStr.toUpperCase()));
-            } catch (IllegalArgumentException e) {
-                event.setRecurrence(Recurrence.ONCE);
-            }
-
-            // ── EventType ─────────────────────────────────────────────────
-            String eventTypeStr = call.getString("eventType", "OTHER");
-            try {
-                event.setEventType(EventType.valueOf(eventTypeStr.toUpperCase()));
-            } catch (IllegalArgumentException e) {
-                event.setEventType(EventType.OTHER);
-            }
-
-            // ── ReminderCalendars ─────────────────────────────────────────
-            Set<ReminderCalendar> reminderCalendars = new HashSet<>();
-            JSArray remCalArr = call.getArray("reminderCalendars");
-            if (remCalArr != null) {
-                for (int i = 0; i < remCalArr.length(); i++) {
-                    try {
-                        reminderCalendars.add(
-                            ReminderCalendar.valueOf(remCalArr.getString(i).toUpperCase())
-                        );
-                    } catch (Exception ignored) {}
-                }
-            }
-            if (reminderCalendars.isEmpty()) {
-                reminderCalendars.add(ReminderCalendar.AD);     // sensible default
-            }
-            event.setReminderCalendars(reminderCalendars);
-
-            // ── targetYear or numberOfYears ─────────────────────────────────────────────
             Integer targetYear = call.getInt("targetYear");
+            Integer fromYear = call.getInt("fromYear");
             List<EventOccurrence> occurrences;
             if (targetYear != null && targetYear > 0) {
                 occurrences = occurrenceService.generateOccurrencesForYear(event, targetYear);
             } else {
                 Integer numberOfYears = call.getInt("numberOfYears");
                 int n = (numberOfYears != null && numberOfYears > 0) ? numberOfYears : 3;
-                occurrences = occurrenceService.generateOccurrences(event, n);
+                occurrences = occurrenceService.generateOccurrences(event, n, fromYear);
             }
 
             JSArray occArray = new JSArray();
-            for (EventOccurrence occ : occurrences) {
-                if (occ == null || occ.occurrenceDate() == null) continue;
-                JSObject occObj = new JSObject();
-                occObj.put("eventId",          occ.eventId() != null ? occ.eventId() : 0L);
-                occObj.put("reminderCalendar", occ.reminderCalendar() != null ? occ.reminderCalendar().name() : "AD");
-                occObj.put("occurrenceDate",   occ.occurrenceDate().toString()); // "YYYY-MM-DD"
-                occArray.put(occObj);
+            appendOccurrencesToArray(occArray, occurrences, -1);
+
+            JSObject response = new JSObject();
+            response.put("occurrences", occArray);
+            call.resolve(response);
+
+        } catch (Exception e) {
+            call.reject(e.getMessage());
+        }
+    }
+
+    /**
+     * Batch-generate occurrences for all events in a single bridge call.
+     */
+    @PluginMethod
+    public void generateAllOccurrences(PluginCall call) {
+        if (occurrenceService == null) { call.reject("Calendar data could not be loaded"); return; }
+
+        try {
+            JSArray eventsArr = call.getArray("events");
+            Integer numberOfYears = call.getInt("numberOfYears");
+            Integer fromYear = call.getInt("fromYear");
+            int n = (numberOfYears != null && numberOfYears > 0) ? numberOfYears : 3;
+
+            JSArray occArray = new JSArray();
+            if (eventsArr != null) {
+                for (int i = 0; i < eventsArr.length(); i++) {
+                    try {
+                        org.json.JSONObject raw = eventsArr.getJSONObject(i);
+                        JSObject evObj = JSObject.fromJSONObject(raw);
+                        CalendarEvent event = parseCalendarEvent(evObj);
+                        List<EventOccurrence> occs = occurrenceService.generateOccurrences(event, n, fromYear);
+                        appendOccurrencesToArray(occArray, occs, i);
+                    } catch (Exception ignored) {
+                        // Graceful per-event degradation
+                    }
+                }
             }
 
             JSObject response = new JSObject();

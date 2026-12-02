@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
 import { adToBs, getTithiInfo, parseYMD, getRelativeDaysDesc, NEPALI_MONTHS } from "../utils/calendarUtils";
+import MoonPhase from "./MoonPhase";
 import {
   BirthdayIcon,
   AnniversaryIcon,
@@ -61,6 +62,7 @@ export default function SelectedDateDetails({
           bsMonthNepali: bsMonthNepali,
           tithiFormatted: tithi.fullText,
           tithiTiming:    tithi.tithiSegments || "",
+          tithi:          tithi,
         });
       } catch (err) {
         console.error("SelectedDateDetails: failed to load date info", err);
@@ -78,6 +80,9 @@ export default function SelectedDateDetails({
     // Show skeleton / loading state while async calls are in-flight
     return (
       <section className="selected-date-card" aria-label="Selected Date Details">
+        <div className="selected-date-moon-corner" aria-hidden="true">
+          <MoonPhase tithi={null} adDate={selectedDate} size={36} />
+        </div>
         <div className="selected-date-header">
           <div className="date-header-left">
             <span className="date-eyebrow">— — —</span>
@@ -85,11 +90,11 @@ export default function SelectedDateDetails({
             {relativeDaysText && (
               <span className="date-relative-pill">{relativeDaysText}</span>
             )}
-            <div className="date-multiverse-row">
-              <span className="multiverse-item bs-item"><span className="multiverse-label">BS:</span> …</span>
-              <span className="multiverse-item tithi-item"><span className="multiverse-label">TITHI:</span> …</span>
-              <span className="multiverse-item tithi-timing-item"><span className="multiverse-label">TIMING:</span> …</span>
-            </div>
+          </div>
+          <div className="date-multiverse-row">
+            <span className="multiverse-item bs-item"><span className="multiverse-label">BS:</span> …</span>
+            <span className="multiverse-item tithi-item"><span className="multiverse-label">TITHI:</span> …</span>
+            <span className="multiverse-item tithi-timing-item"><span className="multiverse-label">TIMING:</span> …</span>
           </div>
         </div>
       </section>
@@ -107,6 +112,11 @@ export default function SelectedDateDetails({
 
   return (
     <section className="selected-date-card" aria-label="Selected Date Details">
+      {/* Top right corner: Moon Shape of that day using that day's tithi */}
+      <div className="selected-date-moon-corner" title={`${dateInfo.tithiFormatted || "Tithi"} Moon Phase`}>
+        <MoonPhase tithi={dateInfo.tithi} size={36} />
+      </div>
+
       {/* Date Header Info */}
       <div className="selected-date-header">
         <div className="date-header-left">
@@ -115,19 +125,19 @@ export default function SelectedDateDetails({
           {relativeDaysText && (
             <span className="date-relative-pill">{relativeDaysText}</span>
           )}
-          <div className="date-multiverse-row">
-            <span className="multiverse-item bs-item">
-              <span className="multiverse-label">BS:</span> {dateInfo.bsFormatted}
+        </div>
+        <div className="date-multiverse-row">
+          <span className="multiverse-item bs-item">
+            <span className="multiverse-label">BS:</span> {dateInfo.bsFormatted}
+          </span>
+          <span className="multiverse-item tithi-item">
+            <span className="multiverse-label">TITHI:</span> {dateInfo.tithiFormatted}
+          </span>
+          {dateInfo.tithiTiming ? (
+            <span className="multiverse-item tithi-timing-item">
+              <span className="multiverse-label">TIMING:</span> {dateInfo.tithiTiming}
             </span>
-            <span className="multiverse-item tithi-item">
-              <span className="multiverse-label">TITHI:</span> {dateInfo.tithiFormatted}
-            </span>
-            {dateInfo.tithiTiming ? (
-              <span className="multiverse-item tithi-timing-item">
-                <span className="multiverse-label">TIMING:</span> {dateInfo.tithiTiming}
-              </span>
-            ) : null}
-          </div>
+          ) : null}
         </div>
       </div>
 

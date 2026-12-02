@@ -14,11 +14,78 @@ const CalendarEngine = registerPlugin('CalendarEngine');
 //  Each Map stores at most a few hundred entries per session (a few KB).
 // ─────────────────────────────────────────────────────────────────────────────
 
-const _bsCache      = new Map(); // "AD_Y-M-D"  → { year, month, day, monthName }
-const _adCache      = new Map(); // "BS_Y-M-D"  → { year, month, day, adDate }
-const _tithiCache   = new Map(); // "YYYY-MM-DD" → tithi result object
-const _monthAdCache = new Map(); // "AD_Y-M"    → { days }
-const _monthBsCache = new Map(); // "BS_Y-M"    → { days }
+const _bsCache          = new Map(); // "AD_Y-M-D"  → { year, month, day, monthName }
+const _adCache          = new Map(); // "BS_Y-M-D"  → { year, month, day, adDate }
+const _tithiCache       = new Map(); // "YYYY-MM-DD" → tithi result object
+const _monthAdCache     = new Map(); // "AD_Y-M"    → { days }
+const _monthBsCache     = new Map(); // "BS_Y-M"    → { days }
+const _monthAdGridCache = new Map(); // "CITY_AD_Y-M" → cell[]
+const _monthBsGridCache = new Map(); // "CITY_BS_Y-M" → cell[]
+
+const GRID_CACHE_STORAGE_KEY = "tricalendar_grid_cache_v1";
+const MAX_PERSISTED_GRIDS = 6;
+
+let _activeCity = (() => {
+  try {
+    return localStorage.getItem("tricalendar_location") || "KATHMANDU";
+  } catch {
+    return "KATHMANDU";
+  }
+})();
+
+function clearTithiAndGridCaches() {
+  _tithiCache.clear();
+  _monthAdCache.clear();
+  _monthBsCache.clear();
+  _monthAdGridCache.clear();
+  _monthBsGridCache.clear();
+  try {
+    localStorage.removeItem(GRID_CACHE_STORAGE_KEY);
+  } catch {
+    // Ignore storage removal failure
+  }
+}
+
+function readPersistedGridMap() {
+  try {
+    const raw = localStorage.getItem(GRID_CACHE_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writePersistedGrid(key, cells) {
+  try {
+    const store = readPersistedGridMap();
+    delete store[key];
+    store[key] = cells;
+    const keys = Object.keys(store);
+    while (keys.length > MAX_PERSISTED_GRIDS) {
+      const oldest = keys.shift();
+      delete store[oldest];
+    }
+    localStorage.setItem(GRID_CACHE_STORAGE_KEY, JSON.stringify(store));
+  } catch {
+    // Ignore storage quota/access failure
+  }
+}
+
+/**
+ * Synchronously retrieves a cached month grid (in-memory or localStorage)
+ * so the calendar can paint immediately on startup without waiting on the native bridge.
+ */
+export function getCachedMonthGrid(mode, year, month) {
+  const key = `${_activeCity}_${mode}_${year}-${month}`;
+  const memMap = mode === "BS" ? _monthBsGridCache : _monthAdGridCache;
+  if (memMap.has(key)) return memMap.get(key);
+  const persisted = readPersistedGridMap()[key];
+  if (Array.isArray(persisted) && persisted.length > 0) {
+    memMap.set(key, persisted);
+    return persisted;
+  }
+  return null;
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  Static data (names only — no algorithmic tables)
@@ -193,7 +260,13 @@ export async function getTithiSegments(adDateInput, city) {
  * @returns {Promise<{ city: string, region: string }>}
  */
 export async function setCalendarLocation(params) {
-  return CalendarEngine.setLocation(params);
+  const res = await CalendarEngine.setLocation(params);
+  const resolvedCity = res?.city || params?.city;
+  if (resolvedCity && resolvedCity !== _activeCity) {
+    _activeCity = resolvedCity;
+    clearTithiAndGridCaches();
+  }
+  return res;
 }
 
 /**
@@ -211,7 +284,12 @@ export async function getCalendarLocation() {
  * @returns {Promise<{ city: string, displayName: string, region: string, latitude: number, longitude: number }>}
  */
 export async function getDeviceCalendarLocation() {
-  return CalendarEngine.getDeviceLocation();
+  const res = await CalendarEngine.getDeviceLocation();
+  if (res?.city && res.city !== _activeCity) {
+    _activeCity = res.city;
+    clearTithiAndGridCaches();
+  }
+  return res;
 }
 
 /**
@@ -287,204 +365,73 @@ function buildDayIndex(days) {
  * @param {number} month AD month (1–12)
  * @returns {Promise<object[]>}  Array of cell objects
  */
+function formatGridCell(cd, isOtherMonth, id) {
+  return {
+    isEmpty: false,
+    isOtherMonth,
+    id,
+    adDate: cd.adDate,
+    adDay: cd.adDay,
+    adMonth: cd.adMonth,
+    adYear: cd.adYear,
+    bsDay: cd.bsDay,
+    bsMonth: cd.bsMonth,
+    bsYear: cd.bsYear,
+    bsMonthName: cd.bsMonthName,
+    tithiName: cd.tithi?.tithiName ?? "",
+    tithiFull: cd.tithi?.fullText ?? "",
+  };
+}
+
+/**
+ * Returns the month grid for an AD (Gregorian) month view.
+ *
+ * Uses a single {@code getAdMonthGrid} plugin call that computes only the
+ * required 35 or 42 cells (including leading/trailing overflow days).
+ */
 export async function getAdMonthGrid(year, month) {
-  // ── Main month ──────────────────────────────────────────────────────────
-  const mainKey = `AD_${year}-${month}`;
-  let mainDays;
-  if (_monthAdCache.has(mainKey)) {
-    mainDays = _monthAdCache.get(mainKey);
-  } else {
-    const r = await CalendarEngine.getMonthAd({ year, month });
-    mainDays = r.days;
-    _monthAdCache.set(mainKey, mainDays);
+  const cacheKey = `${_activeCity}_AD_${year}-${month}`;
+  if (_monthAdGridCache.has(cacheKey)) {
+    return _monthAdGridCache.get(cacheKey);
   }
 
-  const firstAdDate  = parseYMD(mainDays[0].adDate);
-  const startDOW     = firstAdDate.getUTCDay();   // 0 = Sun
-  const daysInMonth  = mainDays.length;
+  const r = await CalendarEngine.getAdMonthGrid({ year, month });
+  const days = r.days || [];
+  const cells = days.map((cd) => {
+    const isOtherMonth = cd.adYear !== year || cd.adMonth !== month;
+    const prefix = isOtherMonth ? (cd.adYear < year || (cd.adYear === year && cd.adMonth < month) ? "prev-" : "next-") : "";
+    return formatGridCell(cd, isOtherMonth, `${prefix}${cd.adDate}`);
+  });
 
-  const cells = [];
-
-  // ── 1. Leading days from the previous month ──────────────────────────────
-  if (startDOW > 0) {
-    let prevMonth = month - 1;
-    let prevYear  = year;
-    if (prevMonth < 1) { prevMonth = 12; prevYear -= 1; }
-
-    // Fetch previous month — use cache if available
-    const prevKey = `AD_${prevYear}-${prevMonth}`;
-    let prevDays;
-    if (_monthAdCache.has(prevKey)) {
-      prevDays = _monthAdCache.get(prevKey);
-    } else {
-      const r = await CalendarEngine.getMonthAd({ year: prevYear, month: prevMonth });
-      prevDays = r.days;
-      _monthAdCache.set(prevKey, prevDays);
-    }
-    const prevTotal = prevDays.length;
-
-    for (let i = startDOW - 1; i >= 0; i--) {
-      const cd = prevDays[prevTotal - 1 - i];
-      cells.push({
-        isEmpty: false, isOtherMonth: true,
-        id: `prev-${cd.adDate}`,
-        adDate: cd.adDate, adDay: cd.adDay, adMonth: cd.adMonth, adYear: cd.adYear,
-        bsDay: cd.bsDay, bsMonth: cd.bsMonth, bsYear: cd.bsYear, bsMonthName: cd.bsMonthName,
-        tithiName: cd.tithi?.tithiName ?? "",
-        tithiFull: cd.tithi?.fullText   ?? "",
-      });
-    }
-  }
-
-  // ── 2. Days of the current month ─────────────────────────────────────────
-  for (const cd of mainDays) {
-    cells.push({
-      isEmpty: false, isOtherMonth: false,
-      id: cd.adDate,
-      adDate: cd.adDate, adDay: cd.adDay, adMonth: cd.adMonth, adYear: cd.adYear,
-      bsDay: cd.bsDay, bsMonth: cd.bsMonth, bsYear: cd.bsYear, bsMonthName: cd.bsMonthName,
-      tithiName: cd.tithi?.tithiName ?? "",
-      tithiFull: cd.tithi?.fullText   ?? "",
-    });
-  }
-
-  // ── 3. Trailing days from the next month ──────────────────────────────────
-  const totalGridCells = cells.length > 35 ? 42 : 35;
-  const trailingCount  = totalGridCells - cells.length;
-
-  if (trailingCount > 0) {
-    let nextMonth = month + 1;
-    let nextYear  = year;
-    if (nextMonth > 12) { nextMonth = 1; nextYear += 1; }
-
-    const nextKey = `AD_${nextYear}-${nextMonth}`;
-    let nextDays;
-    if (_monthAdCache.has(nextKey)) {
-      nextDays = _monthAdCache.get(nextKey);
-    } else {
-      const r = await CalendarEngine.getMonthAd({ year: nextYear, month: nextMonth });
-      nextDays = r.days;
-      _monthAdCache.set(nextKey, nextDays);
-    }
-
-    for (let i = 0; i < trailingCount; i++) {
-      const cd = nextDays[i];
-      cells.push({
-        isEmpty: false, isOtherMonth: true,
-        id: `next-${cd.adDate}`,
-        adDate: cd.adDate, adDay: cd.adDay, adMonth: cd.adMonth, adYear: cd.adYear,
-        bsDay: cd.bsDay, bsMonth: cd.bsMonth, bsYear: cd.bsYear, bsMonthName: cd.bsMonthName,
-        tithiName: cd.tithi?.tithiName ?? "",
-        tithiFull: cd.tithi?.fullText   ?? "",
-      });
-    }
-  }
-
+  _monthAdGridCache.set(cacheKey, cells);
+  writePersistedGrid(cacheKey, cells);
   return cells;
 }
 
 /**
  * Returns the month grid for a BS (Bikram Sambat) month view.
  *
- * Uses a single {@code getMonthBs} call for the main month.
- * The first AD date of the BS month determines the starting day-of-week so the
- * grid aligns correctly on a Sunday-first week layout.
- *
- * @param {number} bsYear  BS year
- * @param {number} bsMonth BS month (1–12)
- * @returns {Promise<object[]>}  Array of cell objects
+ * Uses a single {@code getBsMonthGrid} plugin call that computes only the
+ * required 35 or 42 cells (including leading/trailing overflow days).
  */
 export async function getBsMonthGrid(bsYear, bsMonth) {
-  // ── Main month ──────────────────────────────────────────────────────────
-  const mainKey = `BS_${bsYear}-${bsMonth}`;
-  let mainDays;
-  if (_monthBsCache.has(mainKey)) {
-    mainDays = _monthBsCache.get(mainKey);
-  } else {
-    const r = await CalendarEngine.getMonthBs({ year: bsYear, month: bsMonth });
-    mainDays = r.days;
-    _monthBsCache.set(mainKey, mainDays);
+  const cacheKey = `${_activeCity}_BS_${bsYear}-${bsMonth}`;
+  if (_monthBsGridCache.has(cacheKey)) {
+    return _monthBsGridCache.get(cacheKey);
   }
 
-  const firstAdDate = parseYMD(mainDays[0].adDate);
-  const startDOW    = firstAdDate.getUTCDay();  // 0 = Sun
+  const r = await CalendarEngine.getBsMonthGrid({ year: bsYear, month: bsMonth });
+  const days = r.days || [];
+  const cells = days.map((cd) => {
+    const isOtherMonth = cd.bsYear !== bsYear || cd.bsMonth !== bsMonth;
+    const prefix = isOtherMonth
+      ? (cd.bsYear < bsYear || (cd.bsYear === bsYear && cd.bsMonth < bsMonth) ? "bs-prev-" : "bs-next-")
+      : "bs-";
+    return formatGridCell(cd, isOtherMonth, `${prefix}${cd.bsYear}-${cd.bsMonth}-${cd.bsDay}`);
+  });
 
-  const cells = [];
-
-  // ── 1. Leading days from the previous BS month ────────────────────────────
-  if (startDOW > 0) {
-    let prevBsMonth = bsMonth - 1;
-    let prevBsYear  = bsYear;
-    if (prevBsMonth < 1) { prevBsMonth = 12; prevBsYear -= 1; }
-
-    const prevKey = `BS_${prevBsYear}-${prevBsMonth}`;
-    let prevDays;
-    if (_monthBsCache.has(prevKey)) {
-      prevDays = _monthBsCache.get(prevKey);
-    } else {
-      const r = await CalendarEngine.getMonthBs({ year: prevBsYear, month: prevBsMonth });
-      prevDays = r.days;
-      _monthBsCache.set(prevKey, prevDays);
-    }
-    const prevTotal = prevDays.length;
-
-    for (let i = startDOW - 1; i >= 0; i--) {
-      const cd = prevDays[prevTotal - 1 - i];
-      cells.push({
-        isEmpty: false, isOtherMonth: true,
-        id: `bs-prev-${cd.bsYear}-${cd.bsMonth}-${cd.bsDay}`,
-        adDate: cd.adDate, adDay: cd.adDay, adMonth: cd.adMonth, adYear: cd.adYear,
-        bsDay: cd.bsDay, bsMonth: cd.bsMonth, bsYear: cd.bsYear, bsMonthName: cd.bsMonthName,
-        tithiName: cd.tithi?.tithiName ?? "",
-        tithiFull: cd.tithi?.fullText   ?? "",
-      });
-    }
-  }
-
-  // ── 2. Days of the current BS month ──────────────────────────────────────
-  for (const cd of mainDays) {
-    cells.push({
-      isEmpty: false, isOtherMonth: false,
-      id: `bs-${cd.bsYear}-${cd.bsMonth}-${cd.bsDay}`,
-      adDate: cd.adDate, adDay: cd.adDay, adMonth: cd.adMonth, adYear: cd.adYear,
-      bsDay: cd.bsDay, bsMonth: cd.bsMonth, bsYear: cd.bsYear, bsMonthName: cd.bsMonthName,
-      tithiName: cd.tithi?.tithiName ?? "",
-      tithiFull: cd.tithi?.fullText   ?? "",
-    });
-  }
-
-  // ── 3. Trailing days from the next BS month ───────────────────────────────
-  const totalGridCells = cells.length > 35 ? 42 : 35;
-  const trailingCount  = totalGridCells - cells.length;
-
-  if (trailingCount > 0) {
-    let nextBsMonth = bsMonth + 1;
-    let nextBsYear  = bsYear;
-    if (nextBsMonth > 12) { nextBsMonth = 1; nextBsYear += 1; }
-
-    const nextKey = `BS_${nextBsYear}-${nextBsMonth}`;
-    let nextDays;
-    if (_monthBsCache.has(nextKey)) {
-      nextDays = _monthBsCache.get(nextKey);
-    } else {
-      const r = await CalendarEngine.getMonthBs({ year: nextBsYear, month: nextBsMonth });
-      nextDays = r.days;
-      _monthBsCache.set(nextKey, nextDays);
-    }
-
-    for (let i = 0; i < trailingCount; i++) {
-      const cd = nextDays[i];
-      cells.push({
-        isEmpty: false, isOtherMonth: true,
-        id: `bs-next-${cd.bsYear}-${cd.bsMonth}-${cd.bsDay}`,
-        adDate: cd.adDate, adDay: cd.adDay, adMonth: cd.adMonth, adYear: cd.adYear,
-        bsDay: cd.bsDay, bsMonth: cd.bsMonth, bsYear: cd.bsYear, bsMonthName: cd.bsMonthName,
-        tithiName: cd.tithi?.tithiName ?? "",
-        tithiFull: cd.tithi?.fullText   ?? "",
-      });
-    }
-  }
-
+  _monthBsGridCache.set(cacheKey, cells);
+  writePersistedGrid(cacheKey, cells);
   return cells;
 }
 
@@ -513,6 +460,19 @@ export async function getBsMonthGrid(bsYear, bsMonth) {
 export async function generateOccurrences(eventInput) {
   const result = await CalendarEngine.generateOccurrences(eventInput);
   return result.occurrences;
+}
+
+/**
+ * Batch-generate occurrences for a list of events in a single bridge call.
+ */
+export async function generateAllOccurrences(events, { fromYear, numberOfYears = 4 } = {}) {
+  if (!events || events.length === 0) return [];
+  const result = await CalendarEngine.generateAllOccurrences({
+    events,
+    fromYear,
+    numberOfYears,
+  });
+  return result.occurrences || [];
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

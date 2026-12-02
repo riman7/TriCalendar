@@ -16,8 +16,15 @@ import {
   CheckIcon
 } from "./Icons";
 
-export default function AddEventModal({ initialDateAd, eventToEdit = null, onClose, onSave }) {
+export default function AddEventModal({
+  initialDateAd,
+  eventToEdit = null,
+  preferredCalendar = "AD",
+  onClose,
+  onSave
+}) {
   const isEditing = Boolean(eventToEdit);
+  const defaultCal = preferredCalendar === "BS" ? "BS" : "AD";
 
   // Input calendar mode for date entry: "AD" or "BS"
   const [dateMode, setDateMode] = useState(eventToEdit?.dateType || "AD");
@@ -47,7 +54,7 @@ export default function AddEventModal({ initialDateAd, eventToEdit = null, onClo
 
   // Recurrence calendar type for yearly (multiple selection allowed): "AD", "BS", "TITHI"
   const [yearlyCalendars, setYearlyCalendars] = useState(
-    eventToEdit?.reminderCalendars || ["BS"]
+    eventToEdit?.reminderCalendars || [defaultCal]
   );
 
   // Notification / Reminder timing configuration — array of reminder configs
@@ -159,11 +166,11 @@ export default function AddEventModal({ initialDateAd, eventToEdit = null, onClo
 
     if (eventType === "BIRTHDAY" || eventType === "ANNIVERSARY") {
       finalRecurrence = "YEARLY";
-      finalReminderCalendars = yearlyCalendars.length > 0 ? yearlyCalendars : ["BS"];
+      finalReminderCalendars = yearlyCalendars.length > 0 ? yearlyCalendars : [defaultCal];
     } else {
       finalRecurrence = recurrence;
       if (recurrence === "YEARLY") {
-        finalReminderCalendars = yearlyCalendars.length > 0 ? yearlyCalendars : ["AD"];
+        finalReminderCalendars = yearlyCalendars.length > 0 ? yearlyCalendars : [defaultCal];
       } else {
         finalReminderCalendars = [dateMode === "BS" ? "BS" : "AD"];
       }

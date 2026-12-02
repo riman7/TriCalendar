@@ -1,5 +1,6 @@
 import { parseYMD, getRelativeDaysDesc, NEPALI_MONTHS } from "../utils/calendarUtils";
 import { BirthdayIcon, AnniversaryIcon, MeetingIcon, OtherIcon } from "./Icons";
+import MoonPhase from "./MoonPhase";
 
 export default function BaseEvents({
   events = [],
@@ -70,6 +71,11 @@ export default function BaseEvents({
                 }}
                 title="Click to view and jump to this base event on the calendar"
               >
+                {/* Top right corner: Moon Shape of that day using tithi */}
+                <div className="base-event-moon-corner" title={tithiText ? `${tithiText} Moon Phase` : "Moon Phase"}>
+                  <MoonPhase tithi={event.anchorLunarDate} adDate={event.anchorAdDate} size={20} />
+                </div>
+
                 {/* Date Badge */}
                 <div
                   className={`upcoming-date-box ${

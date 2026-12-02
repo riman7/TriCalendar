@@ -1,4 +1,5 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from "react";
+import { Capacitor, SystemBars, SystemBarsStyle, SystemBarType } from "@capacitor/core";
 
 import { initializeDatabase } from "./database/database";
 import { runMigrations }      from './database/migrations';
@@ -8,7 +9,14 @@ import {
   updateEvent as dbUpdateEvent,
   deleteEvent as dbDeleteEvent,
 } from './repositories/eventRepository';
-import { generateOccurrences, adToBs, setCalendarLocation } from './utils/calendarUtils';
+import {
+  generateOccurrences,
+  generateAllOccurrences,
+  getAdMonthGrid,
+  getCachedMonthGrid,
+  adToBs,
+  setCalendarLocation
+} from './utils/calendarUtils';
 import {
   scheduleEventNotifications,
   cancelEventNotifications,
@@ -51,8 +59,20 @@ function App() {
     async function setup() {
       try {
         checkAuthRedirectCallback();
+        const now = new Date();
+        const initYear = now.getFullYear();
+        const initMonth = now.getMonth() + 1;
+
+        // Pre-warm current month's calendar grid in parallel with SQLite setup
+        const gridWarmup = getCachedMonthGrid("AD", initYear, initMonth)
+          ? Promise.resolve()
+          : getAdMonthGrid(initYear, initMonth).catch((err) =>
+              console.warn("Grid pre-warm failed:", err)
+            );
+
         await initializeDatabase();
         await runMigrations();
+        await gridWarmup;
         console.log("Database and migrations ready");
         setDbReady(true);
       } catch (error) {
@@ -72,11 +92,33 @@ function App() {
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
+    if (Capacitor.isNativePlatform()) {
+      SystemBars.setStyle({
+        bar: SystemBarType.StatusBar,
+        style: theme === "dark" ? SystemBarsStyle.Dark : SystemBarsStyle.Light,
+      }).catch(() => {});
+    }
   }, [theme]);
 
   const handleToggleTheme = (newTheme) => {
     setTheme(newTheme);
     try { localStorage.setItem("tricalendar_theme", newTheme); } catch {}
+  };
+
+  // ── Preferred Calendar for Display ("AD" or "BS") ────────────────────────────
+  const [preferredCalendar, setPreferredCalendar] = useState(() => {
+    try {
+      const saved = localStorage.getItem("tricalendar_preferred_calendar");
+      return saved === "BS" ? "BS" : "AD";
+    } catch {
+      return "AD";
+    }
+  });
+
+  const handlePreferredCalendarChange = (newCal) => {
+    const normalized = newCal === "BS" ? "BS" : "AD";
+    setPreferredCalendar(normalized);
+    try { localStorage.setItem("tricalendar_preferred_calendar", normalized); } catch {}
   };
 
   // ── Location (Panchang / Tithi City) ─────────────────────────────────────────
@@ -112,34 +154,35 @@ function App() {
       const dbEvents = await getAllEvents();
       setEvents(dbEvents);
 
-      // Fire ALL generateOccurrences calls in parallel — no sequential waiting
-      const results = await Promise.all(
-        dbEvents.map(event =>
-          generateOccurrences({
-            eventId:           event.id,
-            title:             event.title,
-            description:       event.description || "",
-            anchorAdDate:      event.anchorAdDate,
-            anchorBsDate:      event.anchorBsDate,
-            anchorLunarDate:   event.anchorLunarDate,   // may be null → plugin skips TITHI
-            recurrence:        event.recurrence,
-            eventType:         event.eventType,
-            reminderCalendars: event.reminderCalendars,
-            numberOfYears:     3,
-          }).catch(err => {
-            console.error("Failed to generate occurrences for event:", event.id, err);
-            return []; // graceful degradation — don't fail the whole load
-          })
-        )
-      );
+      if (dbEvents.length === 0) {
+        setOccurrences([]);
+        return;
+      }
 
-      const allOccs = results.flatMap((occs, i) =>
-        occs.map(occ => ({
-          eventId:          dbEvents[i].id,
-          reminderCalendar: occ.reminderCalendar,
-          occurrenceDateAd: occ.occurrenceDate,
-        }))
-      );
+      const currentYear = new Date().getFullYear();
+      const payloadEvents = dbEvents.map(event => ({
+        eventId:           event.id,
+        title:             event.title,
+        description:       event.description || "",
+        anchorAdDate:      event.anchorAdDate,
+        anchorBsDate:      event.anchorBsDate,
+        anchorLunarDate:   event.anchorLunarDate,
+        recurrence:        event.recurrence,
+        eventType:         event.eventType,
+        reminderCalendars: event.reminderCalendars,
+      }));
+
+      // Single batch bridge call starting from currentYear (covers [currentYear, currentYear + 3])
+      const rawOccs = await generateAllOccurrences(payloadEvents, {
+        fromYear: currentYear,
+        numberOfYears: 4,
+      });
+
+      const allOccs = rawOccs.map(occ => ({
+        eventId:          occ.eventIndex !== undefined ? dbEvents[occ.eventIndex].id : occ.eventId,
+        reminderCalendar: occ.reminderCalendar,
+        occurrenceDateAd: occ.occurrenceDate,
+      }));
 
       setOccurrences(allOccs);
 
@@ -316,6 +359,23 @@ function App() {
   const [showAddModal, setShowAddModal]               = useState(false);
   const [editingEvent, setEditingEvent]               = useState(null);
   const [addModalInitialDate, setAddModalInitialDate] = useState(null);
+  const [showSettings, setShowSettings]               = useState(false);
+  const [settingsSection, setSettingsSection]         = useState(null);
+
+  const handleOpenSettings = () => {
+    setSettingsSection(null);
+    setShowSettings(true);
+  };
+
+  const handleOpenSettingsSection = (section) => {
+    setSettingsSection(section);
+    setShowSettings(true);
+  };
+
+  const handleCloseSettings = () => {
+    setShowSettings(false);
+    setSettingsSection(null);
+  };
 
   const handleOpenAddEvent = (presetDate = selectedDate) => {
     setEditingEvent(null);
@@ -384,18 +444,48 @@ function App() {
   }
 
   // ── Render ────────────────────────────────────────────────────────────────────
-  if (dbError) return <p>Database error: {dbError}</p>;
-  if (!dbReady) return <p>Initializing TriCalendar…</p>;
+  if (dbError) {
+    return (
+      <div className="mobile-viewport-wrapper" data-theme={theme}>
+        <div className="app-splash-screen">
+          <img src="/logo.png" alt="TriCalendar" className="splash-logo" />
+          <p className="splash-error">Unable to start TriCalendar: {dbError}</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!dbReady) {
+    return (
+      <div className="mobile-viewport-wrapper" data-theme={theme}>
+        <div className="app-splash-screen" role="status" aria-label="Loading TriCalendar">
+          <img src="/logo.png" alt="TriCalendar" className="splash-logo" />
+          <h1 className="splash-title">TriCalendar</h1>
+          <p className="splash-subtitle">AD · BS · Tithi</p>
+          <div className="splash-loader" aria-hidden="true" />
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="mobile-viewport-wrapper" data-theme={theme}>
+      <div className="status-bar-shield" aria-hidden="true" />
       <main className="mobile-container">
 
         <Header
           theme={theme}
           onToggleTheme={handleToggleTheme}
+          preferredCalendar={preferredCalendar}
+          onPreferredCalendarChange={handlePreferredCalendarChange}
           currentLocation={location}
+          eventsCount={events.length}
           onDataReload={loadData}
+          showSettings={showSettings}
+          settingsSection={settingsSection}
+          onOpenSettings={handleOpenSettings}
+          onOpenSettingsSection={handleOpenSettingsSection}
+          onCloseSettings={handleCloseSettings}
           onLocationChange={async (newCity) => {
             setLocation(newCity);
             try {
@@ -423,6 +513,8 @@ function App() {
             occurrencesByDateMap={occurrencesByDateMap}
             todayStr={todayStr}
             onVisibleYearChange={setVisibleYear}
+            location={location}
+            preferredCalendar={preferredCalendar}
           />
         </div>
 
@@ -471,6 +563,7 @@ function App() {
           <AddEventModal
             initialDateAd={addModalInitialDate || selectedDate}
             eventToEdit={editingEvent}
+            preferredCalendar={preferredCalendar}
             onClose={() => {
               setShowAddModal(false);
               setEditingEvent(null);
@@ -480,7 +573,35 @@ function App() {
         )}
 
         <footer className="app-footer">
-          <p>TriCalendar · AD · BS · Tithi</p>
+          <p className="footer-tagline">TriCalendar · AD · BS · Tithi</p>
+          <div className="footer-links-row">
+            <a
+              href="https://riman7.github.io/TriCalendar/"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="footer-link"
+            >
+              Privacy Policy
+            </a>
+            <span className="footer-dot" aria-hidden="true">·</span>
+            <a
+              href="https://riman7.github.io/TriCalendar/terms.html"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="footer-link"
+            >
+              Terms of Service
+            </a>
+            <span className="footer-dot" aria-hidden="true">·</span>
+            <button
+              type="button"
+              className="footer-support-btn"
+              onClick={() => handleOpenSettingsSection("support")}
+            >
+              Support Me ❤️
+            </button>
+          </div>
+          <p className="footer-copyright">© 2026 TriCalendar. All rights reserved.</p>
         </footer>
       </main>
     </div>
